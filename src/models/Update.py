@@ -27,7 +27,7 @@ class LocalUpdate(object):
 
     def train(self, net):
         net.train()
-        net_copy = copy.deepcopy(net).state_dict()
+        initial_state = copy.deepcopy(net.state_dict())
         # train and update
         optimizer = torch.optim.SGD(net.parameters(), lr=self.args.lr, momentum=self.args.momentum)
 
@@ -47,7 +47,7 @@ class LocalUpdate(object):
                                100. * batch_idx / len(self.ldr_train), loss.item()))
                 batch_loss.append(loss.item())
             epoch_loss.append(sum(batch_loss)/len(batch_loss))
-            temp_net = net.state_dict()
-            for k in net_copy.keys():
-                net_copy[k] = temp_net[k] -net_copy[k]
-        return net_copy, sum(epoch_loss) / len(epoch_loss)
+        final_state = net.state_dict()
+        for k in initial_state:
+            initial_state[k] = final_state[k] - initial_state[k]
+        return initial_state, sum(epoch_loss) / len(epoch_loss)

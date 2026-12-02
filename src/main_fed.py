@@ -3,6 +3,7 @@ import copy
 import numpy as np
 from torchvision import datasets, transforms
 import torch
+from torch.utils.data import Subset
 
 import math
 import os
@@ -63,11 +64,14 @@ if __name__ == '__main__':
     # parse args
     args = args_parser()
     args.device = torch.device('cuda:{}'.format(args.gpu) if torch.cuda.is_available() and args.gpu != -1 else 'cpu')
-    csv_path = './outputs/csv/{name}/{model}_{data}/{C}'.format(name=args.mode, C = args.C, model = args.model, data = args.dataset)
-    if not os.path.exists(csv_path):
-        os.makedirs(csv_path)
+    experiment = f'{args.model}_{args.dataset}'
+    if args.train_limit is not None or args.test_limit is not None:
+        experiment += f'_train{args.train_limit or "all"}_test{args.test_limit or "all"}'
+    csv_dir = os.path.join('outputs', 'csv', args.mode, experiment, str(args.C))
+    os.makedirs(csv_dir, exist_ok=True)
+    csv_path = os.path.join(csv_dir, f'{args.Nr}_{args.Nt}_{args.SNRdB}_{args.seed}.csv')
     df = pd.DataFrame(columns=['iter','train_loss', 'train_acc', 'test_loss', 'test_acc', 'time'])
-    df.to_csv('./outputs/csv/{name}/{model}_{data}/{C}/{Nr}_{Nt}_{SNR}_{seed}.csv'.format(name=args.mode, Nr = args.Nr, Nt = args.Nt, SNR = args.SNRdB, C = args.C, model = args.model, data = args.dataset, seed = args.seed),index=False)
+    df.to_csv(csv_path, index=False)
     
     set_rand_seed(args.seed)
 
@@ -75,6 +79,14 @@ if __name__ == '__main__':
         trans_mnist = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.1307,), (0.3081,))])
         dataset_train = datasets.MNIST('../data/mnist/', train=True, download=True, transform=trans_mnist)
         dataset_test = datasets.MNIST('../data/mnist/', train=False, download=True, transform=trans_mnist)
+        if args.train_limit is not None:
+            train_generator = torch.Generator().manual_seed(args.seed)
+            train_indices = torch.randperm(len(dataset_train), generator=train_generator)
+            dataset_train = Subset(dataset_train, train_indices[:args.train_limit].tolist())
+        if args.test_limit is not None:
+            test_generator = torch.Generator().manual_seed(args.seed + 1)
+            test_indices = torch.randperm(len(dataset_test), generator=test_generator)
+            dataset_test = Subset(dataset_test, test_indices[:args.test_limit].tolist())
         # sample users
         if args.iid:
             dict_users = mnist_iid(dataset_train, args.num_users)
@@ -324,10 +336,7 @@ if __name__ == '__main__':
             
 
         for k in w_glob.keys():
-            if iter == 1:
-                w_glob[k] = w_glob[k].long() + grad_glob[k]
-            else:
-                w_glob[k] = w_glob[k] + copy.deepcopy(grad_glob[k])
+            w_glob[k] = w_glob[k] + grad_glob[k]
             
             
         net_glob.load_state_dict(w_glob)
@@ -350,7 +359,7 @@ if __name__ == '__main__':
             l_test = "%f"%loss_test
             list = [i,l_train,a_train,l_test,a_test,t_]
             data = pd.DataFrame([list])
-            data.to_csv('./outputs/csv/{name}/{model}_{data}/{C}/{Nr}_{Nt}_{SNR}_{seed}.csv'.format(name=args.mode, Nr = args.Nr, Nt = args.Nt, SNR = args.SNRdB, C = args.C, model = args.model, data = args.dataset, seed = args.seed),mode= 'a',header=False,index=False)
+            data.to_csv(csv_path, mode='a', header=False, index=False)
             logger.info("average train acc: {:.2f}%".format(acc_train))
             logger.info("average train loss: {:.4f}".format(loss_train))
 

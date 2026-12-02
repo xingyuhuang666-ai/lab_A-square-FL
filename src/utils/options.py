@@ -18,6 +18,8 @@ def args_parser():
 
     # other arguments
     parser.add_argument('--dataset', type=str, default='cifar', help="name of dataset, cifar or mnist")
+    parser.add_argument('--train-limit', type=int, help="number of training samples for an IID MNIST demo")
+    parser.add_argument('--test-limit', type=int, help="number of test samples for an IID MNIST demo")
     parser.add_argument('--iid', default=1, action='store_true', help='whether i.i.d or not')
     parser.add_argument('--num_classes', type=int, default=10, help="number of classes")
     parser.add_argument('--num_channels', type=int, default=3, help="number of channels of imges")
@@ -43,4 +45,11 @@ def args_parser():
     
 
     args = parser.parse_args()
+    if args.train_limit is not None or args.test_limit is not None:
+        if args.dataset != 'mnist' or not args.iid:
+            parser.error("sample limits require IID MNIST")
+        if args.train_limit is not None and not max(1, args.num_users) <= args.train_limit <= 60000:
+            parser.error("--train-limit must be at least the number of clients and at most 60000")
+        if args.test_limit is not None and not 1 <= args.test_limit <= 10000:
+            parser.error("--test-limit must be between 1 and 10000")
     return args
