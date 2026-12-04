@@ -7,14 +7,17 @@ from torch.utils.data import Subset
 
 import math
 import os
+import json
+from tempfile import mkdtemp
 
 
 from utils.sampling import mnist_iid, mnist_noniid, cifar_iid
-from utils.options import args_parser
+from utils.options import DIGITAL_COMPRESSION_MODES, FEDKD_RESULTS_ROOT, args_parser
 from models.Update import LocalUpdate
 from models.Nets import MLP, CNNMnist, CNNCifar,  CNNCifarRes18
 from utils.averaging import FedAvg
 from utils.compressor import initial_S, partial_DFT, turbo_cs, all_reduce, all_sum
+from utils.digital_uplink import decode_update, encode_client_update, fedkd_threshold
 from utils.mimo import estimate_H, beamforming_init, transmit, beamforming
 from utils.blue import blue_transmit, blue_estimate
 from utils.rlc import init_A, RLC, RLCR
@@ -56,6 +59,32 @@ def update_lr(optimaizer, lr):
         param['lr'] = lr
 
 
+def train_digital_round(args, model, dataset, client_samples, clients, compressible, residuals,
+                        *, threshold=None, fixed_rank=None):
+    """Send individual client updates and aggregate their decoded values."""
+    model_state = model.state_dict()
+    decoded_updates, losses, layer_rows = [], [], []
+    uplink_bytes, compression_seconds = 0, 0.0
+    for client in clients:
+        trainer = LocalUpdate(args, dataset, client_samples[client])
+        delta, loss = trainer.train(net=copy.deepcopy(model))
+        losses.append(loss)
+
+        started = time.perf_counter()
+        payloads, stats = encode_client_update(
+            delta, compressible, residuals.setdefault(client, {}),
+            threshold=threshold, fixed_rank=fixed_rank,
+        )
+        uplink_bytes += sum(map(len, payloads.values()))
+        decoded_updates.append({name: decode_update(payload, model_state[name])
+                                for name, payload in payloads.items()})
+        if stats:
+            compression_seconds += time.perf_counter() - started
+            layer_rows.extend(dict(row, client_id=client) for row in stats)
+
+    return FedAvg(decoded_updates), losses, uplink_bytes, compression_seconds, layer_rows
+
+
 logger.info('fed_train')
 counter = 0
 
@@ -67,11 +96,34 @@ if __name__ == '__main__':
     experiment = f'{args.model}_{args.dataset}'
     if args.train_limit is not None or args.test_limit is not None:
         experiment += f'_train{args.train_limit or "all"}_test{args.test_limit or "all"}'
-    csv_dir = os.path.join('outputs', 'csv', args.mode, experiment, str(args.C))
-    os.makedirs(csv_dir, exist_ok=True)
-    csv_path = os.path.join(csv_dir, f'{args.Nr}_{args.Nt}_{args.SNRdB}_{args.seed}.csv')
-    df = pd.DataFrame(columns=['iter','train_loss', 'train_acc', 'test_loss', 'test_acc', 'time'])
-    df.to_csv(csv_path, index=False)
+    uses_digital_uplink = args.mode == 'sgd' or args.mode in DIGITAL_COMPRESSION_MODES
+    columns = ['iter', 'train_loss', 'train_acc', 'test_loss', 'test_acc', 'time']
+    if uses_digital_uplink:
+        partition = 'iid' if args.iid else 'non_iid'
+        settings = partition
+        if args.mode == 'fedkd_schedule':
+            settings += f'_threshold{args.fedkd_threshold_start}-{args.fedkd_threshold_end}'
+        elif args.mode == 'fixed_rank':
+            settings += f'_rank{args.fixed_rank}'
+        if args.mode == 'fedkd_schedule':
+            csv_root = FEDKD_RESULTS_ROOT / 'threshold_schedule' / experiment / settings
+        else:
+            csv_root = os.path.join('outputs', 'csv', args.mode, experiment, settings)
+        os.makedirs(csv_root, exist_ok=True)
+        csv_dir = mkdtemp(prefix=f'seed{args.seed}_', dir=csv_root)
+        csv_path = os.path.join(csv_dir, 'rounds.csv')
+        layer_path = os.path.join(csv_dir, 'layers.csv')
+        with open(os.path.join(csv_dir, 'config.json'), 'w', encoding='utf-8') as config_file:
+            warmup_rounds = warm_up if args.mode in DIGITAL_COMPRESSION_MODES else 0
+            json.dump(dict(vars(args), warmup_rounds=warmup_rounds), config_file, indent=2, default=str)
+        columns += ['client_ids', 'uplink_bytes', 'cumulative_uplink_bytes', 'compression_seconds',
+                    'energy_threshold', 'dense_fallback_rate']
+        logger.info('Experiment results: %s', csv_dir)
+    else:
+        csv_dir = os.path.join('outputs', 'csv', args.mode, experiment, str(args.C))
+        os.makedirs(csv_dir, exist_ok=True)
+        csv_path = os.path.join(csv_dir, f'{args.Nr}_{args.Nt}_{args.SNRdB}_{args.seed}.csv')
+    pd.DataFrame(columns=columns).to_csv(csv_path, index=False)
     
     set_rand_seed(args.seed)
 
@@ -128,6 +180,10 @@ if __name__ == '__main__':
     net_glob.train()
 
     grad_glob = net_glob.state_dict()
+    compressible = {name for name, parameter in net_glob.named_parameters()
+                    if parameter.requires_grad and parameter.is_floating_point() and parameter.ndim >= 2}
+    digital_residuals = {}
+    cumulative_uplink_bytes = 0
     # training
 
     logger.info(args)
@@ -140,6 +196,7 @@ if __name__ == '__main__':
     
     timer = 0
     for iter in range(1, args.epochs+1):
+        round_started = time.perf_counter()
         
         grad_locals, loss_locals = [], []
         buffer_locals = []
@@ -147,7 +204,26 @@ if __name__ == '__main__':
         idxs_users = np.random.choice(range(args.num_users), m, replace=False)
         w_glob = copy.deepcopy(net_glob).state_dict()
         
-        if args.mode == "sgd" or iter <= warm_up:
+        if uses_digital_uplink:
+            compressing = args.mode in DIGITAL_COMPRESSION_MODES and iter > warm_up
+            threshold, fixed_rank = None, None
+            if compressing and args.mode == 'fedkd_schedule':
+                threshold = fedkd_threshold(iter, args.epochs, warm_up,
+                                            args.fedkd_threshold_start, args.fedkd_threshold_end)
+            elif compressing:
+                fixed_rank = args.fixed_rank
+            grad_glob, loss_locals, uplink_bytes, compression_seconds, layer_rows = train_digital_round(
+                args, net_glob, dataset_train, dict_users, idxs_users,
+                compressible if compressing else (), digital_residuals,
+                threshold=threshold, fixed_rank=fixed_rank,
+            )
+            cumulative_uplink_bytes += uplink_bytes
+            fallback_rate = None
+            if layer_rows:
+                fallback_rate = sum(row['encoding'] == 'dense' for row in layer_rows) / len(layer_rows)
+                layer_data = pd.DataFrame(layer_rows).assign(iter=iter)
+                layer_data.to_csv(layer_path, mode='a', header=not os.path.exists(layer_path), index=False)
+        elif iter <= warm_up:
             for idx in idxs_users:
                 local = LocalUpdate(args=args, dataset=dataset_train, idxs=dict_users[idx])
                 grad,  loss = local.train(net=copy.deepcopy(net_glob).to(args.device))
@@ -352,13 +428,17 @@ if __name__ == '__main__':
             acc_train, loss_train = test_img(net_glob, dataset_train, args)
             acc_test, loss_test = test_img(net_glob, dataset_test, args)
             i = "%d"%iter
-            t_ = "%f"%timer
+            t_ = "%f" % (time.perf_counter() - round_started if uses_digital_uplink else timer)
             a_train = "%f"%acc_train
             l_train = "%f"%loss_train
             a_test = "%f"%acc_test
             l_test = "%f"%loss_test
-            list = [i,l_train,a_train,l_test,a_test,t_]
-            data = pd.DataFrame([list])
+            row = [i, l_train, a_train, l_test, a_test, t_]
+            if uses_digital_uplink:
+                client_ids = ' '.join(map(str, idxs_users))
+                row += [client_ids, uplink_bytes, cumulative_uplink_bytes, compression_seconds, threshold, fallback_rate]
+                logger.info('Uplink bytes this round: %d, cumulative: %d', uplink_bytes, cumulative_uplink_bytes)
+            data = pd.DataFrame([row])
             data.to_csv(csv_path, mode='a', header=False, index=False)
             logger.info("average train acc: {:.2f}%".format(acc_train))
             logger.info("average train loss: {:.4f}".format(loss_train))

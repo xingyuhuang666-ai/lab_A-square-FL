@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import torch
 
+from utils.digital_uplink import MODE_NAMES, decode_update, encode_low_rank
+
 
 @dataclass
 class LayerState:
@@ -15,18 +17,9 @@ class LayerState:
 
 def participate(delta, state):
     compensated = delta + state.residual
-    if torch.count_nonzero(compensated).item() == 0:
-        rank, mode, decoded = 0, 'zero', torch.zeros_like(compensated)
-    else:
-        u, singular, vh = torch.linalg.svd(compensated, full_matrices=False)
-        energy = singular.square().cumsum(dim=0)
-        rank = int(torch.searchsorted(energy, state.threshold * energy[-1]).item()) + 1
-        # Count payloads with the same mode tag and a matrix shape known at both ends.
-        if rank * sum(compensated.shape) >= compensated.numel():
-            mode, decoded = 'dense', compensated
-        else:
-            mode = 'factors'
-            decoded = (u[:, :rank] * singular[:rank]) @ vh[:rank, :]
+    payload, rank = encode_low_rank(compensated, threshold=state.threshold)
+    mode = MODE_NAMES[payload[0]]
+    decoded = decode_update(payload, compensated)
 
     residual = compensated - decoded
     residual_norm = residual.norm().item()
