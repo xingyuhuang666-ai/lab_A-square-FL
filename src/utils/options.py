@@ -1,7 +1,7 @@
 import argparse
 from pathlib import Path
 
-DIGITAL_COMPRESSION_MODES = ('fedkd_schedule', 'fixed_rank')
+DIGITAL_COMPRESSION_MODES = ('fedkd_schedule', 'fixed_rank', 'adaptive_rank')
 FEDKD_RESULTS_ROOT = Path(__file__).resolve().parents[3] / 'progress' / 'fedkd' / 'result'
 
 

@@ -60,7 +60,7 @@ def update_lr(optimaizer, lr):
 
 
 def train_digital_round(args, model, dataset, client_samples, clients, compressible, residuals,
-                        *, threshold=None, fixed_rank=None):
+                        *, threshold=None, fixed_rank=None, adaptive_states=None):
     """Send individual client updates and aggregate their decoded values."""
     model_state = model.state_dict()
     decoded_updates, losses, layer_rows = [], [], []
@@ -74,6 +74,7 @@ def train_digital_round(args, model, dataset, client_samples, clients, compressi
         payloads, stats = encode_client_update(
             delta, compressible, residuals.setdefault(client, {}),
             threshold=threshold, fixed_rank=fixed_rank,
+            adaptive_states=None if adaptive_states is None else adaptive_states.setdefault(client, {}),
         )
         uplink_bytes += sum(map(len, payloads.values()))
         decoded_updates.append({name: decode_update(payload, model_state[name])
@@ -183,6 +184,7 @@ if __name__ == '__main__':
     compressible = {name for name, parameter in net_glob.named_parameters()
                     if parameter.requires_grad and parameter.is_floating_point() and parameter.ndim >= 2}
     digital_residuals = {}
+    digital_adaptive_states = {}
     cumulative_uplink_bytes = 0
     # training
 
@@ -210,12 +212,13 @@ if __name__ == '__main__':
             if compressing and args.mode == 'fedkd_schedule':
                 threshold = fedkd_threshold(iter, args.epochs, warm_up,
                                             args.fedkd_threshold_start, args.fedkd_threshold_end)
-            elif compressing:
+            elif compressing and args.mode == 'fixed_rank':
                 fixed_rank = args.fixed_rank
             grad_glob, loss_locals, uplink_bytes, compression_seconds, layer_rows = train_digital_round(
                 args, net_glob, dataset_train, dict_users, idxs_users,
                 compressible if compressing else (), digital_residuals,
                 threshold=threshold, fixed_rank=fixed_rank,
+                adaptive_states=digital_adaptive_states if compressing and args.mode == 'adaptive_rank' else None,
             )
             cumulative_uplink_bytes += uplink_bytes
             fallback_rate = None

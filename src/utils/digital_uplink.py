@@ -1,6 +1,8 @@
 """Encode model updates for the noiseless digital uplink simulation."""
 
 import struct
+from dataclasses import dataclass
+from typing import Optional
 
 import torch
 
@@ -84,8 +86,17 @@ def decode_update(payload, template):
     return (left @ right).reshape(template.shape).to(template.dtype)
 
 
-def encode_client_update(delta, compressible, residuals, *, threshold=None, fixed_rank=None):
-    """Encode one client's update and save the unsent part by parameter name."""
+@dataclass
+class AdaptiveLayerState:
+    threshold: float = 0.90
+    smoothed: Optional[float] = None
+
+
+def encode_client_update(delta, compressible, residuals, *, threshold=None, fixed_rank=None,
+                         adaptive_states=None):
+    """Encode one client's update using dictionaries owned by that client."""
+    if adaptive_states is not None and (threshold is not None or fixed_rank is not None):
+        raise ValueError('Adaptive state selects the threshold for each layer')
     payloads, stats = {}, []
     for name, update in delta.items():
         if name not in compressible:
@@ -94,19 +105,38 @@ def encode_client_update(delta, compressible, residuals, *, threshold=None, fixe
 
         previous = residuals.get(name)
         compensated = update if previous is None else update + previous
-        payload, rank = encode_low_rank(compensated, threshold=threshold, fixed_rank=fixed_rank)
+        state = None if adaptive_states is None else adaptive_states.get(name, AdaptiveLayerState())
+        layer_threshold = threshold if state is None else state.threshold
+        payload, rank = encode_low_rank(compensated, threshold=layer_threshold, fixed_rank=fixed_rank)
         # Use the decoded bytes, including any dense fallback, for feedback.
         residual = compensated - decode_update(payload, update)
         residuals[name] = residual
         norm = residual.norm().item()
+        relative = norm / max(update.norm().item() + norm, 1e-12)
+        if state is not None:
+            if state.smoothed is None:
+                smoothed, trend = relative, 0.0
+            else:
+                smoothed = 0.80 * state.smoothed + 0.20 * relative
+                trend = smoothed - state.smoothed
+            next_threshold = min(0.99, max(0.80, 0.90 + 0.50 * (smoothed - 0.20) + 0.25 * trend))
+            adaptive_states[name] = AdaptiveLayerState(next_threshold, smoothed)
         payloads[name] = payload
-        stats.append({
+        layer_stats = {
             'layer': name,
             'candidate_rank': rank,
             'encoding': MODE_NAMES[payload[0]],
             'uplink_bytes': len(payload),
-            'relative_residual': norm / max(update.norm().item() + norm, 1e-12),
-        })
+            'relative_residual': relative,
+        }
+        if state is not None:
+            layer_stats.update(
+                energy_threshold=layer_threshold,
+                smoothed_residual=smoothed,
+                residual_trend=trend,
+                next_threshold=next_threshold,
+            )
+        stats.append(layer_stats)
     return payloads, stats
 
 

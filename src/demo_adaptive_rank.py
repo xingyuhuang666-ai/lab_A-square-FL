@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
-from utils.digital_uplink import MODE_NAMES, decode_update, encode_low_rank
+from utils.digital_uplink import AdaptiveLayerState, encode_client_update
 
 
 @dataclass
@@ -16,22 +16,38 @@ class LayerState:
 
 
 def participate(delta, state):
+    residuals = {'weight': state.residual}
+    states = {'weight': AdaptiveLayerState(state.threshold, state.smoothed)}
+    _, (stats,) = encode_client_update({'weight': delta}, {'weight'}, residuals, adaptive_states=states)
+    residual, current = residuals['weight'], states['weight']
+    trend = 0.0 if state.smoothed is None else current.smoothed - state.smoothed
     compensated = delta + state.residual
-    payload, rank = encode_low_rank(compensated, threshold=state.threshold)
-    mode = MODE_NAMES[payload[0]]
-    decoded = decode_update(payload, compensated)
+    assert residual.norm().item()**2 <= (1 - state.threshold) * compensated.norm().item()**2 + 1e-12
+    return (LayerState(residual, current.smoothed, current.threshold),
+            stats['candidate_rank'], stats['encoding'], stats['relative_residual'], trend)
 
-    residual = compensated - decoded
-    residual_norm = residual.norm().item()
-    relative = residual_norm / max(delta.norm().item() + residual_norm, 1e-12)
-    if state.smoothed is None:
-        smoothed, trend = relative, 0.0
-    else:
-        smoothed = 0.80 * state.smoothed + 0.20 * relative
-        trend = smoothed - state.smoothed
-    next_threshold = min(0.99, max(0.80, 0.90 + 0.50 * (smoothed - 0.20) + 0.25 * trend))
-    assert residual_norm**2 <= (1 - state.threshold) * compensated.norm().item()**2 + 1e-12
-    return LayerState(residual, smoothed, next_threshold), rank, mode, relative, trend
+
+def check_layer_isolation(delta, zero, expected_next):
+    residuals, states = {'A': {}, 'B': {}}, {'A': {}, 'B': {}}
+    layers = {'first', 'second'}
+    encode_client_update({'first': delta, 'second': zero}, layers,
+                         residuals['A'], adaptive_states=states['A'])
+    saved = states['A'].copy()
+    saved_residual = residuals['A']['first'].clone()
+    assert math.isclose(saved['first'].threshold, expected_next)
+    assert saved['second'].threshold == 0.80
+
+    encode_client_update({'first': zero, 'second': delta}, layers,
+                         residuals['B'], adaptive_states=states['B'])
+    assert states['A'] == saved
+    torch.testing.assert_close(residuals['A']['first'], saved_residual)
+    assert states['B']['first'].threshold == 0.80
+    assert math.isclose(states['B']['second'].threshold, expected_next)
+
+    _, (first, second) = encode_client_update({'first': delta, 'second': delta}, layers,
+                                             residuals['A'], adaptive_states=states['A'])
+    assert first['candidate_rank'] == 3
+    assert second['candidate_rank'] == 2
 
 
 def main():
@@ -43,6 +59,7 @@ def main():
     expected_next = 0.90 + 0.50 * (expected_relative - 0.20)
     expected_smoothed = 0.80 * expected_relative
     expected_trend = expected_smoothed - expected_relative
+    check_layer_isolation(delta, zero, expected_next)
 
     print('round client threshold rank mode     ||E||       q         s         trend     next')
     for round_number, client, update in [(1, 'A', delta), (2, 'B', zero), (3, 'A', delta)]:
@@ -59,6 +76,7 @@ def main():
             expected_residual[2, 2] = 1
             torch.testing.assert_close(current.residual, expected_residual)
             assert math.isclose(relative, expected_relative)
+            assert math.isclose(current.smoothed, expected_relative)
             assert math.isclose(current.threshold, expected_next)
         elif round_number == 2:
             assert (rank, mode, relative, current.smoothed) == (0, 'zero', 0.0, 0.0)
@@ -74,11 +92,20 @@ def main():
 
     _, rank, mode, _, _ = participate(delta, LayerState(zero, threshold=0.96))
     assert (rank, mode) == (3, 'factors')
+
+    # A previous smoothed value of 1 gives s=0.8 and trend=-0.2 on a zero update.
+    # The raw threshold is 1.15, so the upper bound must apply.
+    current, _, _, relative, trend = participate(zero, LayerState(zero, smoothed=1.0))
+    assert relative == 0.0
+    assert math.isclose(current.smoothed, 0.80)
+    assert math.isclose(trend, -0.20)
+    assert current.threshold == 0.99
+
     dense = torch.diag(torch.tensor([4, 1], dtype=torch.float64))
     current, rank, mode, relative, _ = participate(dense, LayerState(torch.zeros_like(dense)))
     assert (rank, mode, relative) == (1, 'dense', 0.0)
     torch.testing.assert_close(current.residual, torch.zeros_like(dense))
-    print('Checks passed: thresholds 0.90 and 0.96, residual feedback, client rejoin, zero, dense fallback.')
+    print('Checks passed: ranks, residual feedback, client rejoin, threshold bounds, zero, dense fallback.')
 
 
 if __name__ == '__main__':
